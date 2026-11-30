@@ -9882,9 +9882,22 @@ fn dgram_send_queue_overflow(
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
 
+    let oversized = vec![0x31; pipe.client.dgram_max_writable_len().unwrap() + 1];
+    let original = oversized.as_ptr();
+    let (err, returned) = pipe.client.dgram_try_send_buf(oversized).unwrap_err();
+    assert_eq!(err, Error::BufferTooShort);
+    assert_eq!(original, returned.as_ptr());
+    assert_eq!(pipe.client.dgram_send_queue_len(), 0);
+
     assert_eq!(pipe.client.dgram_send(b"hello, world"), Ok(()));
     assert_eq!(pipe.client.dgram_send(b"ciao, mondo"), Ok(()));
     assert_eq!(pipe.client.dgram_send(b"hola, mundo"), Err(Error::Done));
+    let retry = b"hola, mundo".to_vec();
+    let original = retry.as_ptr();
+    let (err, retry) = pipe.client.dgram_try_send_buf(retry).unwrap_err();
+    assert_eq!(err, Error::Done);
+    assert_eq!(original, retry.as_ptr());
+    assert_eq!(retry, b"hola, mundo");
 
     assert_eq!(pipe.advance(), Ok(()));
 
@@ -9900,6 +9913,11 @@ fn dgram_send_queue_overflow(
 
     let result3 = pipe.server.dgram_recv(&mut buf);
     assert_eq!(result3, Err(Error::Done));
+
+    assert_eq!(pipe.client.dgram_try_send_buf(retry), Ok(()));
+    assert_eq!(pipe.advance(), Ok(()));
+    let len = pipe.server.dgram_recv(&mut buf).unwrap();
+    assert_eq!(&buf[..len], b"hola, mundo");
 }
 
 #[rstest]

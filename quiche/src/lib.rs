@@ -7174,19 +7174,34 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// [`dgram_send()`]: struct.Connection.html#method.dgram_send
     pub fn dgram_send_buf(&mut self, buf: F::DgramBuf) -> Result<()> {
+        self.dgram_try_send_buf(buf).map_err(|(err, _)| err)
+    }
+
+    /// Queues an owned DATAGRAM without copying and returns the original buffer
+    /// alongside the error if the adapter did not accept it. A full send queue
+    /// returns [`Done`] without evicting an older DATAGRAM.
+    ///
+    /// [`Done`]: enum.Error.html#variant.Done
+    pub fn dgram_try_send_buf(
+        &mut self, buf: F::DgramBuf,
+    ) -> std::result::Result<(), (Error, F::DgramBuf)> {
         let max_payload_len = match self.dgram_max_writable_len() {
             Some(v) => v,
 
-            None => return Err(Error::InvalidState),
+            None => return Err((Error::InvalidState, buf)),
         };
 
         if buf.as_ref().len() > max_payload_len {
-            return Err(Error::BufferTooShort);
+            return Err((Error::BufferTooShort, buf));
         }
 
-        self.dgram_send_queue.push(buf)?;
+        let active_path = match self.paths.get_active_mut() {
+            Ok(path) => path,
 
-        let active_path = self.paths.get_active_mut()?;
+            Err(err) => return Err((err, buf)),
+        };
+
+        self.dgram_send_queue.try_push(buf)?;
 
         if self.dgram_send_queue.byte_size() >
             active_path.recovery.cwnd_available()

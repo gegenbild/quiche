@@ -48,8 +48,14 @@ impl<F: BufFactory> DatagramQueue<F> {
     }
 
     pub fn push(&mut self, data: F::DgramBuf) -> Result<()> {
+        self.try_push(data).map_err(|(err, _)| err)
+    }
+
+    pub fn try_push(
+        &mut self, data: F::DgramBuf,
+    ) -> std::result::Result<(), (Error, F::DgramBuf)> {
         if self.is_full() {
-            return Err(Error::Done);
+            return Err((Error::Done, data));
         }
 
         self.queue_bytes_size += data.as_ref().len();
