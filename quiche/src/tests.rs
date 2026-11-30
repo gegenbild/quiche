@@ -13707,6 +13707,7 @@ fn pmtud_probe_success(
     config.verify_peer(false);
     config.set_max_send_udp_payload_size(1400);
     config.discover_pmtu(true);
+    config.enable_dgram(true, 8, 8);
 
     let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
     assert_eq!(pipe.handshake(), Ok(()));
@@ -13740,7 +13741,14 @@ fn pmtud_probe_success(
     assert_eq!(pipe.client.path_event_next(), Some(expected_valid.clone()));
     assert_eq!(pipe.client.path_event_next(), None);
 
+    let validated = pipe.client.dgram_max_writable_len().unwrap();
     pipe.client.revalidate_pmtu();
+    let safe = validated - (current_mtu - MIN_CLIENT_INITIAL_LEN);
+    assert_eq!(pipe.client.dgram_max_writable_len(), Some(safe));
+    assert_eq!(
+        pipe.client.dgram_send(&vec![0; validated]),
+        Err(Error::BufferTooShort)
+    );
     assert_eq!(
         pipe.client.path_event_next(),
         Some(PathEvent::PmtuUpdated {
@@ -13755,6 +13763,7 @@ fn pmtud_probe_success(
 
     assert_eq!(pipe.advance(), Ok(()));
     assert_eq!(pipe.client.path_event_next(), Some(expected_valid));
+    assert_eq!(pipe.client.dgram_max_writable_len(), Some(validated));
     assert_eq!(pipe.client.path_event_next(), None);
 }
 

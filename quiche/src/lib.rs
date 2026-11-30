@@ -7263,6 +7263,11 @@ impl<F: BufFactory> Connection<F> {
                 let dcid = self.destination_id();
                 // Start from the maximum packet size...
                 let mut max_len = self.max_send_udp_payload_size();
+                // A probe may temporarily increase recovery's packet budget.
+                // DATAGRAMs travel in packets bounded by the validated MTU.
+                if let Some(pmtud) = &self.paths.get_active().ok()?.pmtud {
+                    max_len = max_len.min(pmtud.get_current_mtu());
+                }
                 // ...subtract the Short packet header overhead...
                 // (1 byte of pkt_len + len of dcid)
                 max_len = max_len.saturating_sub(1 + dcid.len());
