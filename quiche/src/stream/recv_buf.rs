@@ -36,6 +36,7 @@ use crate::stream::RecvAction;
 use crate::stream::RecvBufResetReturn;
 use crate::Error;
 use crate::Result;
+use crate::StreamProtection;
 
 use crate::flowcontrol;
 
@@ -63,6 +64,9 @@ pub struct RecvBuf {
 
     /// The final stream offset received from the peer, if any.
     fin_off: Option<u64>,
+
+    /// Protection of the first FIN accepted on a STREAM frame.
+    pub(crate) fin_protection: Option<StreamProtection>,
 
     /// The error code received via RESET_STREAM.
     error: Option<u64>,
@@ -121,6 +125,8 @@ impl RecvBuf {
 
         if new_fin {
             self.fin_off = Some(buf.max_off());
+            self.fin_protection =
+                Some(StreamProtection::from_early(buf.received_early));
         }
 
         // No need to store empty buffer that doesn't carry the fin flag, but
@@ -437,6 +443,11 @@ impl RecvBuf {
         };
 
         buf.off() == self.off
+    }
+
+    /// First retained chunk. The read path separately checks readiness.
+    pub(crate) fn front_chunk(&self) -> Option<&RangeBuf> {
+        self.data.first_key_value().map(|(_, buf)| buf)
     }
 
     /// Returns the number of bytes that can be read contiguously from the

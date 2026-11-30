@@ -72,6 +72,9 @@ where
     /// Whether this contains the final byte in the stream.
     pub(crate) fin: bool,
 
+    /// Whether a received STREAM range was protected with 0-RTT keys.
+    pub(crate) received_early: bool,
+
     _bf: PhantomData<F>,
 }
 
@@ -92,6 +95,7 @@ where
             pos: 0,
             off,
             fin,
+            received_early: false,
             _bf: Default::default(),
         }
     }
@@ -146,6 +150,7 @@ where
             off: self.off + at as u64,
             _bf: Default::default(),
             fin: self.fin,
+            received_early: self.received_early,
         };
 
         self.pos = cmp::min(self.pos, self.start + at);

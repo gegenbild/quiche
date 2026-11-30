@@ -526,6 +526,36 @@ pub struct RecvInfo {
     pub to: SocketAddr,
 }
 
+/// Packet protection level of received STREAM data or a FIN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamProtection {
+    /// Data received using the client's early traffic keys.
+    ZeroRtt,
+    /// Data received using application traffic keys.
+    OneRtt,
+}
+
+impl StreamProtection {
+    fn from_early(early: bool) -> Self {
+        if early {
+            Self::ZeroRtt
+        } else {
+            Self::OneRtt
+        }
+    }
+}
+
+/// The bytes and optional FIN delivered by a provenance-aware stream read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRecvInfo {
+    /// Number of bytes copied to the output.
+    pub len: usize,
+    /// Protection of those bytes, or `None` when no bytes were copied.
+    pub data: Option<StreamProtection>,
+    /// Protection of the first accepted FIN, when the read reaches EOF.
+    pub fin: Option<StreamProtection>,
+}
+
 /// Ancillary information about outgoing packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendInfo {
@@ -5833,6 +5863,36 @@ impl<F: BufFactory> Connection<F> {
         self.stream_recv_buf(stream_id, out)
     }
 
+    /// Reads a contiguous range received at one packet protection level.
+    ///
+    /// Returns at most one buffered chunk per call. When retransmitted
+    /// ranges overlap, the first accepted copy determines each byte's
+    /// protection. FIN is reported separately because it can arrive in a
+    /// different packet from the final byte. Like [`stream_recv()`], this
+    /// updates flow control and can return [`Error::Done`].
+    ///
+    /// [`stream_recv()`]: Self::stream_recv
+    pub fn stream_recv_with_info(
+        &mut self, stream_id: u64, out: &mut [u8],
+    ) -> Result<StreamRecvInfo> {
+        let stream = self
+            .streams
+            .get(stream_id)
+            .ok_or(Error::InvalidStreamState(stream_id))?;
+        let chunk = stream.recv.front_chunk();
+        let level =
+            chunk.map(|buf| StreamProtection::from_early(buf.received_early));
+        let fin_level = stream.recv.fin_protection;
+        let cap = chunk.map_or(0, |buf| out.len().min(buf.len()));
+        let (len, fin) = self.stream_recv(stream_id, &mut out[..cap])?;
+
+        Ok(StreamRecvInfo {
+            len,
+            data: level.filter(|_| len > 0),
+            fin: fin_level.filter(|_| fin),
+        })
+    }
+
     /// Reads contiguous data from a stream into the provided [`bytes::BufMut`].
     ///
     /// **NOTE**:
@@ -8775,7 +8835,10 @@ impl<F: BufFactory> Connection<F> {
                     return Err(Error::InvalidPacket);
                 },
 
-            frame::Frame::Stream { stream_id, data } => {
+            frame::Frame::Stream {
+                stream_id,
+                mut data,
+            } => {
                 // Peer can't send on our unidirectional streams.
                 if !stream::is_bidi(stream_id) &&
                     stream::is_local(stream_id, self.is_server)
@@ -8818,6 +8881,7 @@ impl<F: BufFactory> Connection<F> {
 
                 let was_draining = stream.recv.is_draining();
 
+                data.received_early = hdr.ty == Type::ZeroRTT;
                 stream.recv.write(data)?;
 
                 // The receive side can complete without the stream becoming

@@ -1285,6 +1285,140 @@ fn zero_rtt(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
 }
 
 #[rstest]
+fn stream_recv_with_info_keeps_first_copy(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    use StreamProtection::OneRtt;
+    use StreamProtection::ZeroRtt;
+
+    let mut config =
+        test_utils::Pipe::default_config_no_pq(cc_algorithm_name).unwrap();
+    config.enable_early_data();
+    let mut original = test_utils::Pipe::with_config(&mut config).unwrap();
+    original.handshake().unwrap();
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    pipe.client
+        .set_session(original.client.session().unwrap())
+        .unwrap();
+    let mut pkt = [0; 4096];
+    let (len, _) = pipe.client.send(&mut pkt).unwrap();
+    pipe.server_recv(&mut pkt[..len]).unwrap();
+
+    // A reordered early chunk and an early FIN arrive before the prefix.
+    let frame = |stream_id, off, bytes: &[u8], fin| frame::Frame::Stream {
+        stream_id,
+        data: RangeBuf::from(bytes, off, fin),
+    };
+    let len = test_utils::encode_pkt(
+        &mut pipe.client,
+        Type::ZeroRTT,
+        &[
+            frame(0, 2, b"cd", false),
+            frame(0, 6, b"", true),
+            frame(4, 0, b"", true),
+        ],
+        &mut pkt,
+    )
+    .unwrap();
+    pipe.server_recv(&mut pkt[..len]).unwrap();
+    let mut out = [0; 15];
+    assert_eq!(
+        pipe.server.stream_recv_with_info(0, &mut out),
+        Err(Error::Done)
+    );
+
+    pipe.advance().unwrap();
+    assert!(pipe.server.is_established());
+    let len = test_utils::encode_pkt(
+        &mut pipe.client,
+        Type::Short,
+        &[frame(0, 0, b"abcdef", true), frame(8, 0, b"", true)],
+        &mut pkt,
+    )
+    .unwrap();
+    pipe.server_recv(&mut pkt[..len]).unwrap();
+
+    // The overlapping 1-RTT copy supplies only the two holes. Neither the
+    // connection's current keys nor the repeated FIN can relabel prior data.
+    for (cap, bytes, data, fin) in [
+        (0, &b""[..], None, None),
+        (15, b"ab", Some(OneRtt), None),
+        (1, b"c", Some(ZeroRtt), None),
+        (15, b"d", Some(ZeroRtt), None),
+        (15, b"ef", Some(OneRtt), Some(ZeroRtt)),
+    ] {
+        let info = pipe
+            .server
+            .stream_recv_with_info(0, &mut out[..cap])
+            .unwrap();
+        assert_eq!(info, StreamRecvInfo {
+            len: bytes.len(),
+            data,
+            fin
+        });
+        assert_eq!(&out[..info.len], bytes);
+    }
+    assert!(pipe.server.stream_finished(0));
+
+    // FIN-only streams have no data protection to report. A zero-capacity
+    // read consumes the FIN even after the connection changes keys.
+    for (id, level) in [(4, ZeroRtt), (8, OneRtt)] {
+        let info = pipe.server.stream_recv_with_info(id, &mut []).unwrap();
+        assert_eq!(info, StreamRecvInfo {
+            len: 0,
+            data: None,
+            fin: Some(level)
+        });
+        assert_eq!(
+            pipe.server.stream_recv_with_info(id, &mut []),
+            Err(Error::Done)
+        );
+    }
+}
+
+#[test]
+fn stream_recv_with_info_reset_and_read_shutdown() {
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    pipe.handshake().unwrap();
+    pipe.client.stream_send(0, b"data", true).unwrap();
+    pipe.client.stream_send(4, b"data", false).unwrap();
+    pipe.advance().unwrap();
+
+    pipe.server.stream_shutdown(4, Shutdown::Read, 42).unwrap();
+    // The reset supersedes unread data and FIN on stream 0. The local read
+    // shutdown on stream 4 continues to drain subsequent frames.
+    pipe.send_pkt_to_server(
+        Type::Short,
+        &[
+            frame::Frame::ResetStream {
+                stream_id: 0,
+                error_code: 42,
+                final_size: 4,
+            },
+            frame::Frame::Stream {
+                stream_id: 4,
+                data: RangeBuf::from(b"end", 4, true),
+            },
+        ],
+        &mut [0; 4096],
+    )
+    .unwrap();
+    assert_eq!(
+        pipe.server.stream_recv_with_info(0, &mut []),
+        Err(Error::StreamReset(42))
+    );
+    assert_eq!(
+        pipe.server.stream_recv_with_info(0, &mut []),
+        Err(Error::Done)
+    );
+    assert_eq!(
+        pipe.server.stream_recv_with_info(4, &mut []),
+        Err(Error::Done)
+    );
+}
+
+#[rstest]
 fn stream_send_on_32bit_arch(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
 ) {
