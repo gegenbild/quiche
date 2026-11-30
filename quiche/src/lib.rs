@@ -6816,6 +6816,22 @@ impl<F: BufFactory> Connection<F> {
         self.streams.peer_streams_left_uni()
     }
 
+    /// Raises the cumulative number of unidirectional streams the peer may
+    /// initiate. A larger limit is advertised in the next available 1-RTT
+    /// packet. This allows a server to start with zero credit and grant it
+    /// after application-level admission. Smaller limits have no effect.
+    pub fn raise_max_streams_uni(&mut self, limit: u64) -> Result<()> {
+        if limit > MAX_STREAM_ID {
+            return Err(Error::StreamLimit);
+        }
+
+        if self.streams.raise_max_streams_uni(limit) {
+            self.should_send_max_streams_uni = true;
+        }
+
+        Ok(())
+    }
+
     /// Returns an iterator over streams that have outstanding data to read.
     ///
     /// Note that the iterator will only include streams that were readable at

@@ -2415,6 +2415,29 @@ fn stream_left_bidi(
     assert_eq!(MAX_STREAM_ID - 3, pipe.server.peer_streams_left_bidi());
 }
 
+#[test]
+fn grant_unidirectional_credit_after_handshake() {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.set_initial_max_streams_uni(0);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    pipe.handshake().unwrap();
+    assert_eq!(pipe.client.peer_streams_left_uni(), 0);
+
+    assert_eq!(pipe.server.raise_max_streams_uni(1), Ok(()));
+    assert_eq!(pipe.server.raise_max_streams_uni(0), Ok(()));
+    assert_eq!(
+        pipe.server.raise_max_streams_uni(MAX_STREAM_ID + 1),
+        Err(Error::StreamLimit)
+    );
+    pipe.advance().unwrap();
+    assert_eq!(pipe.client.peer_streams_left_uni(), 1);
+    assert_eq!(pipe.client.stream_send(2, b"input", false), Ok(5));
+    pipe.advance().unwrap();
+    let mut data = [0; 5];
+    assert_eq!(pipe.server.stream_recv(2, &mut data), Ok((5, false)));
+    assert_eq!(&data, b"input");
+}
+
 #[rstest]
 fn stream_left_uni(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

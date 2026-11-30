@@ -604,6 +604,16 @@ impl<F: BufFactory> StreamMap<F> {
         self.local_max_streams_bidi_next
     }
 
+    /// Raises the pending credit without changing the limit already advertised.
+    pub fn raise_max_streams_uni(&mut self, limit: u64) -> bool {
+        if limit <= self.local_max_streams_uni_next {
+            return false;
+        }
+
+        self.local_max_streams_uni_next = limit;
+        true
+    }
+
     /// Commits the new max_streams_uni limit.
     pub fn update_max_streams_uni(&mut self) {
         self.local_max_streams_uni = self.local_max_streams_uni_next;
