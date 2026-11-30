@@ -704,12 +704,99 @@ impl Drop for Handshake {
     }
 }
 
+/// Delivery policy for server post-handshake CRYPTO. RFC 9001 section 4.5
+/// allows the server to send NewSessionTicket here. TLS KeyUpdate and
+/// post-handshake client authentication are forbidden in QUIC.
+pub(crate) enum TicketDelivery {
+    Immediate,
+    Deferred(Vec<u8>),
+    Finished,
+}
+
+impl TicketDelivery {
+    const HEADER_LEN: usize = 4;
+    const MAX_MESSAGE_LEN: usize = 64 * 1024;
+
+    // BoringSSL can split and coalesce messages across callback boundaries.
+    // Retain only the first message, without allocating for extra tickets.
+    fn hold(ticket: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+        let header_left = Self::HEADER_LEN.saturating_sub(ticket.len());
+        let (header, body) = data.split_at(header_left.min(data.len()));
+        ticket.extend_from_slice(header);
+        if ticket.len() < Self::HEADER_LEN {
+            return Ok(());
+        }
+
+        // TLS handshake type NewSessionTicket.
+        if ticket[0] != 4 {
+            return Err(Error::TlsFail);
+        }
+        let len = Self::message_len(ticket);
+        if len > Self::MAX_MESSAGE_LEN {
+            return Err(Error::TlsFail);
+        }
+
+        let take = (len - ticket.len()).min(body.len());
+        ticket.extend_from_slice(&body[..take]);
+        Ok(())
+    }
+
+    fn message_len(ticket: &[u8]) -> usize {
+        Self::HEADER_LEN +
+            u32::from_be_bytes([0, ticket[1], ticket[2], ticket[3]]) as usize
+    }
+
+    pub(super) fn publish(
+        &mut self, stream: &mut crate::stream::Stream,
+    ) -> Result<()> {
+        let ticket = match self {
+            Self::Immediate => return Err(Error::InvalidState),
+            Self::Finished => return Err(Error::Done),
+            Self::Deferred(ticket) => ticket,
+        };
+        if ticket.len() < Self::HEADER_LEN ||
+            ticket.len() != Self::message_len(ticket)
+        {
+            return Err(Error::Done);
+        }
+        if stream.send.cap()? < ticket.len() {
+            return Err(Error::Done);
+        }
+        stream.send.write(ticket, false)?;
+        *self = Self::Finished;
+        Ok(())
+    }
+}
+
+#[test]
+fn deferred_ticket_fragmentation_and_bound() {
+    let first = [4, 0, 0, 3, 5, 6, 7];
+    let second = [4, 0, 0, 2, 8, 9];
+    let flight = [first.as_slice(), &second].concat();
+    for split in 0..=flight.len() {
+        let mut held = Vec::new();
+        TicketDelivery::hold(&mut held, &flight[..split]).unwrap();
+        TicketDelivery::hold(&mut held, &flight[split..]).unwrap();
+        assert_eq!(held, first);
+    }
+    for header in [[4, 1, 0, 0], [2, 0, 0, 0]] {
+        let mut held = Vec::new();
+        assert_eq!(
+            TicketDelivery::hold(&mut held, &header),
+            Err(Error::TlsFail)
+        );
+        assert_eq!(held.len(), 4);
+    }
+}
+
 pub struct ExData<'a> {
     pub application_protos: &'a Vec<Vec<u8>>,
 
     pub crypto_ctx: &'a mut [packet::CryptoContext; packet::Epoch::count()],
 
     pub session: &'a mut Option<Vec<u8>>,
+
+    pub(super) ticket_delivery: &'a mut TicketDelivery,
 
     pub local_error: &'a mut Option<ConnectionError>,
 
@@ -879,6 +966,15 @@ extern "C" fn add_handshake_data(
     );
 
     let buf = unsafe { slice::from_raw_parts(data, len) };
+
+    if level == crypto::Level::OneRTT {
+        match ex_data.ticket_delivery {
+            TicketDelivery::Immediate => (),
+            TicketDelivery::Deferred(ticket) =>
+                return i32::from(TicketDelivery::hold(ticket, buf).is_ok()),
+            TicketDelivery::Finished => return 1,
+        }
+    }
 
     let space = match level {
         crypto::Level::Initial => &mut ex_data.crypto_ctx[packet::Epoch::Initial],

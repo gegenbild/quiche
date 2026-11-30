@@ -1221,6 +1221,90 @@ fn streamio_mixed_actions(
     assert!(pipe.server.stream_finished(4));
 }
 
+#[test]
+fn deferred_ticket_published_after_handshake_resumes_new_connection() {
+    let mut config = test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+    config.enable_early_data();
+
+    // An existing connection retains the original immediate policy.
+    let mut immediate = test_utils::Pipe::with_config(&mut config).unwrap();
+    config.enable_deferred_session_ticket();
+    immediate.handshake().unwrap();
+    immediate.advance().unwrap();
+    assert!(immediate.client.session().is_some());
+    assert_eq!(
+        immediate.server.publish_deferred_session_ticket(),
+        Err(Error::InvalidState)
+    );
+
+    let mut cold = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(
+        cold.server.publish_deferred_session_ticket(),
+        Err(Error::InvalidState)
+    );
+    cold.handshake().unwrap();
+    cold.advance().unwrap();
+    assert!(cold.client.session().is_none());
+    assert_eq!(
+        cold.client.publish_deferred_session_ticket(),
+        Err(Error::InvalidState)
+    );
+    cold.server.publish_deferred_session_ticket().unwrap();
+    assert_eq!(
+        cold.server.publish_deferred_session_ticket(),
+        Err(Error::Done)
+    );
+    cold.advance().unwrap();
+
+    let mut warm = test_utils::Pipe::with_config(&mut config).unwrap();
+    warm.client
+        .set_session(cold.client.session().unwrap())
+        .unwrap();
+    let mut datagram = [0; 1500];
+    let (len, _) = warm.client.send(&mut datagram).unwrap();
+    warm.server_recv(&mut datagram[..len]).unwrap();
+    assert!(warm.server.is_in_early_data());
+    warm.client.stream_send(0, b"hello", false).unwrap();
+    let (len, _) = warm.client.send(&mut datagram).unwrap();
+    warm.server_recv(&mut datagram[..len]).unwrap();
+    let mut early = [0; 5];
+    let info = warm.server.stream_recv_with_info(0, &mut early).unwrap();
+    assert_eq!(info.data, Some(StreamProtection::ZeroRtt));
+    assert_eq!(&early, b"hello");
+
+    warm.advance().unwrap();
+    assert!(warm.server.is_established() && warm.client.is_established());
+    assert!(warm.client.is_resumed() && warm.server.is_resumed());
+    assert!(warm.client.session().is_none());
+}
+
+#[test]
+fn deferred_ticket_discard_before_and_after_handshake() {
+    let mut config = test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+    config.enable_deferred_session_ticket();
+    for early_discard in [false, true] {
+        let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+        if early_discard {
+            pipe.server.discard_deferred_session_ticket();
+        }
+        pipe.handshake().unwrap();
+        pipe.server.discard_deferred_session_ticket();
+        assert_eq!(
+            pipe.server.publish_deferred_session_ticket(),
+            Err(Error::Done)
+        );
+        pipe.advance().unwrap();
+        assert!(pipe.client.session().is_none());
+    }
+    let mut closing = test_utils::Pipe::with_config(&mut config).unwrap();
+    closing.handshake().unwrap();
+    closing.server.close(true, 1, b"").unwrap();
+    assert_eq!(
+        closing.server.publish_deferred_session_ticket(),
+        Err(Error::InvalidState)
+    );
+}
+
 #[rstest]
 fn zero_rtt(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
     let mut buf = [0; 65535];
