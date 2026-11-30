@@ -1498,8 +1498,8 @@ impl<H: DriverHooks> ApplicationOverQuic for H3Driver<H> {
         else {
             // Errors returned by the IoWorker rather than the driver are
             // expected and already counted in metrics:
-            // - `HandshakeError`: with 0-RTT early data, the handshake can
-            //   still fail (e.g. time out) after the application was started.
+            // - `HandshakeError`: with 0-RTT early data, the handshake can still
+            //   fail (e.g. time out) after the application was started.
             // - `quiche::Error`: the connection was closed by quiche, typically
             //   because of a peer protocol violation.
             if work_loop_error.is::<HandshakeError>() ||
