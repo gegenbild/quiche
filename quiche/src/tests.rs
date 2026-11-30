@@ -1249,7 +1249,12 @@ fn deferred_ticket_published_after_handshake_resumes_new_connection() {
         cold.client.publish_deferred_session_ticket(),
         Err(Error::InvalidState)
     );
+    assert!(cold
+        .server
+        .deferred_session_ticket_identity()
+        .is_some_and(|id| !id.is_empty()));
     cold.server.publish_deferred_session_ticket().unwrap();
+    assert!(cold.server.deferred_session_ticket_identity().is_none());
     assert_eq!(
         cold.server.publish_deferred_session_ticket(),
         Err(Error::Done)
@@ -1276,6 +1281,32 @@ fn deferred_ticket_published_after_handshake_resumes_new_connection() {
     assert!(warm.server.is_established() && warm.client.is_established());
     assert!(warm.client.is_resumed() && warm.server.is_resumed());
     assert!(warm.client.session().is_none());
+}
+
+#[test]
+fn early_data_policy_only_allows_configured_prefix() {
+    let stream = |stream_id, offset, fin| frame::Frame::Stream {
+        stream_id,
+        data: RangeBuf::from(b"hello", offset, fin),
+    };
+    assert!(allowed_early_frame(&stream(0, 3, false), 0, 8));
+    for forbidden in [
+        stream(0, 4, false),
+        stream(4, 0, false),
+        stream(0, 0, true),
+        frame::Frame::Datagram { data: vec![1] },
+        frame::Frame::ResetStream {
+            stream_id: 0,
+            error_code: 0,
+            final_size: 0,
+        },
+        frame::Frame::StopSending {
+            stream_id: 0,
+            error_code: 0,
+        },
+    ] {
+        assert!(!allowed_early_frame(&forbidden, 0, 8));
+    }
 }
 
 #[test]

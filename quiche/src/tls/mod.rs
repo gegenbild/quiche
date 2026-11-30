@@ -353,6 +353,20 @@ impl Context {
     }
 }
 
+#[cfg(feature = "boringssl-boring-crate")]
+pub(super) fn set_session_id_context(
+    ssl: &mut boring::ssl::SslRef, context: &[u8],
+) -> Result<()> {
+    use foreign_types_shared::ForeignTypeRef;
+    map_result(unsafe {
+        boring_sys::SSL_set_session_id_context(
+            ssl.as_ptr(),
+            context.as_ptr(),
+            context.len(),
+        )
+    })
+}
+
 // These traits are not automatically implemented because NonNull does not
 // convey ownership. Context uniquely owns the underlying data, and its API
 // preserves Rust's borrowing guarantees.
@@ -744,6 +758,26 @@ impl TicketDelivery {
     fn message_len(ticket: &[u8]) -> usize {
         Self::HEADER_LEN +
             u32::from_be_bytes([0, ticket[1], ticket[2], ticket[3]]) as usize
+    }
+
+    pub(super) fn identity(&self) -> Option<&[u8]> {
+        let Self::Deferred(msg) = self else {
+            return None;
+        };
+        // RFC 8446 section 4.6.1: handshake header, lifetime, age_add,
+        // opaque nonce<0..255>, opaque ticket<1..65535>, extensions.
+        if msg.len() < 13 || msg.len() != Self::message_len(msg) {
+            return None;
+        }
+        let ticket_at = 13 + usize::from(msg[12]);
+        let (length, rest) = msg.get(ticket_at..)?.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*length));
+        if len == 0 {
+            return None;
+        }
+        let (ticket, extensions) = rest.split_at_checked(len)?;
+        let (ext_len, ext) = extensions.split_first_chunk::<2>()?;
+        (usize::from(u16::from_be_bytes(*ext_len)) == ext.len()).then_some(ticket)
     }
 
     pub(super) fn publish(
