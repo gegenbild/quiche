@@ -326,6 +326,16 @@ impl Context {
         })
     }
 
+    #[cfg(feature = "boringssl-boring-crate")]
+    pub fn set_ticket_lifetime(&mut self, seconds: u32) {
+        unsafe {
+            boring_sys::SSL_CTX_set_session_psk_dhe_timeout(
+                self.as_mut_ptr().cast(),
+                seconds,
+            );
+        }
+    }
+
     pub fn set_ticket_key(&mut self, key: &[u8]) -> Result<()> {
         map_result(unsafe {
             SSL_CTX_set_tlsext_ticket_keys(

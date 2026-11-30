@@ -890,6 +890,12 @@ impl Config {
         self.tls_ctx.set_ticket_key(key)
     }
 
+    /// Set the advertised lifetime of newly issued BoringSSL TLS 1.3 tickets.
+    #[cfg(feature = "boringssl-boring-crate")]
+    pub fn set_ticket_lifetime(&mut self, seconds: u32) {
+        self.tls_ctx.set_ticket_lifetime(seconds);
+    }
+
     /// Set the TLS resumption namespace for this connection in the BoringSSL
     /// select-certificate callback. TLS accepts only tickets sealed in the
     /// same namespace. A fresh context forces a full handshake, while still

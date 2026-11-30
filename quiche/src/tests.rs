@@ -1226,6 +1226,9 @@ fn deferred_ticket_published_after_handshake_resumes_new_connection() {
     let mut config = test_utils::Pipe::default_config_no_pq("cubic").unwrap();
     config.enable_early_data();
 
+    #[cfg(feature = "boringssl-boring-crate")]
+    config.set_ticket_lifetime(600);
+
     // An existing connection retains the original immediate policy.
     let mut immediate = test_utils::Pipe::with_config(&mut config).unwrap();
     config.enable_deferred_session_ticket();
@@ -1253,6 +1256,12 @@ fn deferred_ticket_published_after_handshake_resumes_new_connection() {
         .server
         .deferred_session_ticket_identity()
         .is_some_and(|id| !id.is_empty()));
+    #[cfg(feature = "boringssl-boring-crate")]
+    match &cold.server.ticket_delivery {
+        tls::TicketDelivery::Deferred(ticket) =>
+            assert_eq!(&ticket[4..8], &600u32.to_be_bytes()),
+        _ => panic!("missing deferred TLS message"),
+    }
     cold.server.publish_deferred_session_ticket().unwrap();
     assert!(cold.server.deferred_session_ticket_identity().is_none());
     assert_eq!(
@@ -1397,6 +1406,70 @@ fn zero_rtt(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
     let mut b = [0; 15];
     assert_eq!(pipe.server.stream_recv(4, &mut b), Ok((12, true)));
     assert_eq!(&b[..12], b"hello, world");
+}
+
+#[test]
+fn rejected_early_stream_range_is_delivered_once_at_one_rtt() {
+    let mut client_config =
+        test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+    client_config.enable_early_data();
+    let mut first = test_utils::Pipe::with_config(&mut client_config).unwrap();
+    first.handshake().unwrap();
+    first.advance().unwrap();
+
+    let mut new_server = test_utils::Pipe::default_config_no_pq("cubic").unwrap();
+    new_server.enable_early_data();
+    new_server.set_ticket_key(&[71; 48]).unwrap();
+    let mut pipe = test_utils::Pipe::with_client_and_server_config(
+        &mut client_config,
+        &mut new_server,
+    )
+    .unwrap();
+    pipe.client
+        .set_session(first.client.session().unwrap())
+        .unwrap();
+    let mut buf = [0; 4096];
+    let (n, _) = pipe.client.send(&mut buf).unwrap();
+    pipe.server_recv(&mut buf[..n]).unwrap();
+    assert!(pipe.client.is_in_early_data());
+    pipe.client.stream_send(0, b"hello", false).unwrap();
+    test_utils::process_flight(
+        &mut pipe.server,
+        test_utils::emit_flight(&mut pipe.client).unwrap(),
+    )
+    .unwrap();
+    pipe.advance().unwrap();
+    assert!(pipe.client.is_established() && !pipe.client.is_resumed());
+    pipe.client.stream_send(0, b"proof", true).unwrap();
+    pipe.advance().unwrap();
+
+    // Rejected packets cannot be acknowledged by the fresh server. Original
+    // offsets are delivered by loss recovery, without another application write.
+    for _ in 0..4 {
+        if pipe.server.stream_readable(0) {
+            break;
+        }
+        std::thread::sleep(
+            pipe.client
+                .timeout()
+                .unwrap()
+                .min(Duration::from_millis(300)) +
+                Duration::from_millis(1),
+        );
+        pipe.client.on_timeout();
+        pipe.advance().unwrap();
+    }
+    let mut received = Vec::new();
+    loop {
+        let info = pipe.server.stream_recv_with_info(0, &mut buf).unwrap();
+        assert_eq!(info.data, Some(StreamProtection::OneRtt));
+        received.extend_from_slice(&buf[..info.len]);
+        if let Some(level) = info.fin {
+            assert_eq!(level, StreamProtection::OneRtt);
+            break;
+        }
+    }
+    assert_eq!(received, b"helloproof");
 }
 
 #[rstest]
